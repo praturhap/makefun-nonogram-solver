@@ -1,9 +1,260 @@
-// Nonogram solver: every puzzle is encoded as SAT (order-encoded block starts per line) and solved by a small
-// CDCL solver (2-watched literals with blocker literals, VSIDS, 1UIP learning, Luby restarts, periodic learnt-clause
-// reduction). Fully deterministic: the only budget is a conflict count (one global pool split over the remaining
-// puzzles, smallest first); the clock is never read. If a puzzle exhausts its budget, the best partial grid is written.
+// Nonogram solver. Main engine: belief-propagation-guided decimation. Every row/column is a "line factor" whose
+// exact cell marginals come from a forward/backward DP over block placements; rows and columns exchange damped
+// messages, the most biased cells are fixed, and an exact line solver propagates the consequences. If that dead-ends,
+// a CDCL SAT solver (order-encoded block starts, 2-watched literals, VSIDS, 1UIP, Luby restarts) finishes the job,
+// seeded with the BP beliefs as phases and with a decreasing prefix of the decimation decisions as hard units.
+// Fully deterministic: budgets are round / conflict counts, the clock is never read, and the only environment
+// variables read are the MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR paths.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+
+// ---- exact line solver: forward/backward DP. known: 0 unknown, 1 filled, 2 empty. ----
+let dpF = new Uint8Array(1), dpB = new Uint8Array(1);
+// Writes forced values (0 none, 1 filled, 2 empty) of the line into out[0..n); false on contradiction.
+function lineForced(clue: number[], known: Int8Array, n: number, out: Int8Array): boolean {
+  const k = clue.length;
+  out.fill(0, 0, n);
+  if (k === 0) {
+    for (let i = 0; i < n; i++) { if (known[i] === 1) return false; out[i] = 2; }
+    return true;
+  }
+  const S = n + 1, need = (k + 1) * S;
+  if (dpF.length < need) { dpF = new Uint8Array(need * 2); dpB = new Uint8Array(need * 2); }
+  const F = dpF, B = dpB;
+  F.fill(0, 0, need); B.fill(0, 0, need);
+  // F[j*S+i]: first j blocks fit in cells [0,i) and every known-filled cell there is covered
+  F[0] = 1;
+  for (let i = 1; i <= n; i++) F[i] = (F[i - 1] && known[i - 1] !== 1) ? 1 : 0;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1]!, row = j * S, prow = row - S;
+    for (let i = 1; i <= n; i++) {
+      let v = 0;
+      if (F[row + i - 1] && known[i - 1] !== 1) v = 1;
+      if (!v && i >= len) {
+        const s = i - len;
+        let ok = 1;
+        for (let t = s; t < i; t++) if (known[t] === 2) { ok = 0; break; }
+        if (ok) {
+          if (s === 0) v = j === 1 ? 1 : 0;
+          else if (known[s - 1] !== 1 && F[prow + s - 1]) v = 1;
+        }
+      }
+      F[row + i] = v;
+    }
+  }
+  if (!F[k * S + n]) return false;
+  // B[j*S+i]: blocks j..k-1 fit in cells [i,n) and every known-filled cell there is covered
+  B[k * S + n] = 1;
+  for (let i = n - 1; i >= 0; i--) B[k * S + i] = (B[k * S + i + 1] && known[i] !== 1) ? 1 : 0;
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j]!, row = j * S, nrow = row + S;
+    for (let i = n - 1; i >= 0; i--) {
+      let v = 0;
+      if (B[row + i + 1] && known[i] !== 1) v = 1;
+      if (!v && i + len <= n) {
+        let ok = 1;
+        for (let t = i; t < i + len; t++) if (known[t] === 2) { ok = 0; break; }
+        if (ok) {
+          if (i + len === n) v = j === k - 1 ? 1 : 0;
+          else if (known[i + len] !== 1 && B[nrow + i + len + 1]) v = 1;
+        }
+      }
+      B[row + i] = v;
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    let canE = 0, canF = 0;
+    if (known[i] !== 1) for (let j = 0; j <= k; j++) if (F[j * S + i] && B[j * S + i + 1]) { canE = 1; break; }
+    if (known[i] !== 2) {
+      outer: for (let j = 0; j < k; j++) {
+        const len = clue[j]!;
+        for (let s = Math.max(0, i - len + 1); s <= i; s++) {
+          if (s + len > n) continue;
+          let ok = 1;
+          for (let t = s; t < s + len; t++) if (known[t] === 2) { ok = 0; break; }
+          if (!ok) continue;
+          if (s > 0) { if (known[s - 1] === 1 || !F[j * S + s - 1]) continue; } else if (j !== 0) continue;
+          const e = s + len;
+          if (e < n) { if (known[e] === 1 || !B[(j + 1) * S + e + 1]) continue; } else if (j !== k - 1) continue;
+          canF = 1; break outer;
+        }
+      }
+    }
+    if (!canE && !canF) return false;
+    if (canF && !canE) out[i] = 1; else if (canE && !canF) out[i] = 2;
+  }
+  return true;
+}
+
+// ---- grid state with line propagation and an undo trail ----
+class Grid {
+  g: Int8Array;
+  trail: number[] = [];
+  kb: Int8Array; ob: Int8Array;
+  seen: Int32Array; gen = 0;
+  W: number; H: number; rows: number[][]; cols: number[][];
+  constructor(W: number, H: number, rows: number[][], cols: number[][]) {
+    this.W = W; this.H = H; this.rows = rows; this.cols = cols;
+    this.g = new Int8Array(W * H);
+    this.kb = new Int8Array(Math.max(W, H)); this.ob = new Int8Array(Math.max(W, H));
+    this.seen = new Int32Array(W + H);
+  }
+  // lines 0..H-1 are rows, H..H+W-1 columns; false on contradiction
+  propagate(start: number[]): boolean {
+    const { W, H, g, kb, ob, seen } = this;
+    const q = start.slice();
+    const gen = ++this.gen;
+    for (const l of q) seen[l] = gen;
+    let head = 0;
+    while (head < q.length) {
+      const l = q[head++]!;
+      seen[l] = 0;
+      const isRow = l < H, n = isRow ? W : H;
+      if (isRow) for (let x = 0; x < W; x++) kb[x] = g[l * W + x]!;
+      else for (let y = 0; y < H; y++) kb[y] = g[y * W + l - H]!;
+      if (!lineForced(isRow ? this.rows[l]! : this.cols[l - H]!, kb, n, ob)) return false;
+      for (let i = 0; i < n; i++) {
+        const f = ob[i]!;
+        if (!f) continue;
+        const c = isRow ? l * W + i : i * W + (l - H);
+        if (g[c] === 0) {
+          g[c] = f; this.trail.push(c);
+          const o = isRow ? H + i : i;
+          if (seen[o] !== gen) { seen[o] = gen; q.push(o); }
+        } else if (g[c] !== f) return false;
+      }
+    }
+    return true;
+  }
+  set(c: number, v: number): boolean {
+    this.g[c] = v; this.trail.push(c);
+    return this.propagate([(c / this.W) | 0, this.H + (c % this.W)]);
+  }
+  undo(mark: number): void { while (this.trail.length > mark) this.g[this.trail.pop()!] = 0; }
+}
+
+// ---- belief propagation over line factors ----
+class Bp {
+  mr: Float64Array; mc: Float64Array; // row->cell and column->cell messages: P(filled)
+  G: Float64Array; Bk: Float64Array; pf: Float64Array; ee: Float64Array; df: Float64Array;
+  qb: Float64Array; ob: Float64Array; S: number;
+  W: number; H: number; rows: number[][]; cols: number[][];
+  constructor(W: number, H: number, rows: number[][], cols: number[][]) {
+    this.W = W; this.H = H; this.rows = rows; this.cols = cols;
+    this.mr = new Float64Array(W * H).fill(0.5); this.mc = new Float64Array(W * H).fill(0.5);
+    const m = Math.max(W, H); this.S = m + 3;
+    let mk = 1; for (const c of rows) mk = Math.max(mk, c.length); for (const c of cols) mk = Math.max(mk, c.length);
+    this.G = new Float64Array((mk + 2) * this.S); this.Bk = new Float64Array((mk + 2) * this.S);
+    this.pf = new Float64Array(m + 2); this.ee = new Float64Array(m + 2); this.df = new Float64Array(m + 3);
+    this.qb = new Float64Array(m); this.ob = new Float64Array(m);
+  }
+  // q: prior P(filled) per cell of the line (from the crossing lines); out: message to each cell excluding its own prior
+  line(clue: number[], q: Float64Array, n: number, out: Float64Array): boolean {
+    const k = clue.length, { G, Bk, pf, ee, df, S } = this;
+    if (k === 0) { for (let i = 0; i < n; i++) out[i] = 0.001; return true; }
+    const N = n + 1; // virtual empty cell at index n
+    pf[0] = 1;
+    for (let i = 0; i < n; i++) { pf[i + 1] = pf[i]! * q[i]!; ee[i] = 1 - q[i]!; }
+    ee[n] = 1;
+    for (let j = 0; j <= k; j++) for (let i = 0; i <= N; i++) { G[j * S + i] = 0; Bk[j * S + i] = 0; }
+    G[0] = 1;
+    for (let i = 0; i <= N; i++) {
+      if (i > 0) for (let j = 0; j <= k; j++) G[j * S + i] = G[j * S + i]! + G[j * S + i - 1]! * ee[i - 1]!;
+      if (i >= N) break;
+      for (let j = 0; j < k; j++) {
+        const g = G[j * S + i]!, len = clue[j]!;
+        if (g === 0 || i + len > n) continue;
+        const t = (j + 1) * S + i + len + 1;
+        G[t] = G[t]! + g * (pf[i + len]! / pf[i]!) * ee[i + len]!;
+      }
+    }
+    const Z = G[k * S + N]!;
+    if (!(Z > 0)) return false;
+    Bk[k * S + N] = 1;
+    for (let i = N - 1; i >= 0; i--) Bk[k * S + i] = ee[i]! * Bk[k * S + i + 1]!;
+    for (let j = k - 1; j >= 0; j--) {
+      const len = clue[j]!;
+      for (let i = N - 1; i >= 0; i--) {
+        let v = ee[i]! * Bk[j * S + i + 1]!;
+        if (i + len <= n) v += (pf[i + len]! / pf[i]!) * ee[i + len]! * Bk[(j + 1) * S + i + len + 1]!;
+        Bk[j * S + i] = v;
+      }
+    }
+    for (let i = 0; i <= n; i++) df[i] = 0;
+    for (let j = 0; j < k; j++) {
+      const len = clue[j]!;
+      for (let s = 0; s + len <= n; s++) {
+        const g = G[j * S + s]!;
+        if (g === 0) continue;
+        const m = g * (pf[s + len]! / pf[s]!) * ee[s + len]! * Bk[(j + 1) * S + s + len + 1]!;
+        df[s] = df[s]! + m; df[s + len] = df[s + len]! - m;
+      }
+    }
+    let acc = 0;
+    for (let i = 0; i < n; i++) {
+      acc += df[i]!;
+      let p = acc / Z;
+      if (p < 1e-9) p = 1e-9; else if (p > 1 - 1e-9) p = 1 - 1e-9;
+      const a = p / q[i]!, b = (1 - p) / (1 - q[i]!);
+      out[i] = a / (a + b);
+    }
+    return true;
+  }
+  // one damped sweep over all rows then all columns; known cells are clamped
+  sweep(g: Int8Array, damp: number): void {
+    const { W, H, rows, cols, mr, mc, qb, ob } = this;
+    const cl = (p: number) => (p < 0.001 ? 0.001 : p > 0.999 ? 0.999 : p);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) { const c = y * W + x; qb[x] = g[c] === 1 ? 0.999 : g[c] === 2 ? 0.001 : cl(mc[c]!); }
+      if (!this.line(rows[y]!, qb, W, ob)) return;
+      for (let x = 0; x < W; x++) { const c = y * W + x; mr[c] = damp * mr[c]! + (1 - damp) * ob[x]!; }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) { const c = y * W + x; qb[y] = g[c] === 1 ? 0.999 : g[c] === 2 ? 0.001 : cl(mr[c]!); }
+      if (!this.line(cols[x]!, qb, H, ob)) return;
+      for (let y = 0; y < H; y++) { const c = y * W + x; mc[c] = damp * mc[c]! + (1 - damp) * ob[y]!; }
+    }
+  }
+  belief(c: number): number { const a = this.mr[c]! * this.mc[c]!, b = (1 - this.mr[c]!) * (1 - this.mc[c]!); return a / (a + b); }
+}
+
+// BP-guided decimation. Each round: a few BP sweeps, then fix the `frac` most biased unknown cells (to their likely value)
+// and line-propagate. On a dead end, backtrack by flipping the first decision of the most recent rounds (at most maxBT times).
+// Returns the grid state (complete iff solved) plus the BP beliefs.
+function decimate(W: number, H: number, rows: number[][], cols: number[][], maxBT: number) {
+  const p = new Grid(W, H, rows, cols), bp = new Bp(W, H, rows, cols);
+  const all: number[] = []; for (let l = 0; l < H + W; l++) all.push(l);
+  if (!p.propagate(all)) return { p, bp, solved: false };
+  for (let it = 0; it < 30; it++) bp.sweep(p.g, 0.5);
+  const stack: { mark: number; cell: number; val: number; flipped: boolean }[] = [];
+  let bt = 0;
+  for (;;) {
+    const unk: number[] = [];
+    for (let c = 0; c < W * H; c++) if (p.g[c] === 0) unk.push(c);
+    if (!unk.length) return { p, bp, solved: true };
+    for (let s = 0; s < 8; s++) bp.sweep(p.g, 0.5);
+    const sc = unk.map((c) => { const b = bp.belief(c); return [Math.abs(b - 0.5), c, b > 0.5 ? 1 : 2] as [number, number, number]; });
+    sc.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+    const take = Math.max(1, Math.floor(unk.length * 0.03));
+    const mark = p.trail.length;
+    stack.push({ mark, cell: sc[0]![1], val: sc[0]![2], flipped: false });
+    let good = true;
+    for (let i = 0; i < take && i < sc.length; i++) {
+      const [, c, v] = sc[i]!;
+      if (p.g[c]) continue;
+      if (!p.set(c, v)) { good = false; break; }
+    }
+    if (good) continue;
+    for (;;) {
+      if (++bt > maxBT || !stack.length) { if (p.trail.length > mark) p.undo(mark); return { p, bp, solved: false }; }
+      const e = stack.pop()!;
+      p.undo(e.mark);
+      if (e.flipped) continue;
+      if (p.set(e.cell, 3 - e.val)) { stack.push({ mark: e.mark, cell: e.cell, val: 3 - e.val, flipped: true }); break; }
+      p.undo(e.mark);
+    }
+  }
+}
 
 // Compact CDCL SAT solver (2-watched literals, binary implication lists, 1UIP, VSIDS heap, phase saving, Luby restarts).
 class Sat {
@@ -29,7 +280,6 @@ class Sat {
   seen: Uint8Array = new Uint8Array(0);
   pending: number[][] = [];
   ok = true;
-  ncell = 0; // vars 1..ncell are the cell vars: the only decision vars (aux vars are functionally determined)
   lrn: number[] = []; // offsets of learnt clauses of length > 2, for reduceDB
   cact: Float64Array = new Float64Array(0); // learnt-clause activity, indexed by pool offset
 
@@ -89,7 +339,7 @@ class Sat {
     this.trail[this.tn++] = l;
   }
 
-  // returns -1 if no conflict; else conflict descriptor: clause offset (>=0) or encoded binary: -2 - (idx) using confl lits stored
+  // propagate() returns -1 if no conflict, -2 for a binary conflict (literals in c0/c1), else the conflicting clause offset
   c0 = 0; c1 = 0;
   // watch lists: per literal a typed array of (clause offset, blocker literal) pairs, wn = used length in ints
   wl: Int32Array[] = [];
@@ -251,6 +501,7 @@ class Sat {
   // Periodically drop half of the learnt clauses (lowest activity, not locked as a reason),
   // so propagation stays fast on long runs. Learnt clauses are redundant, so deleting is sound.
   // Clauses learnt since the last reduction get a grace period (they start at activity 0).
+  assum: number[] = []; na = 0;
   lrnMark = 0;
   reduceDB(): void {
     const locked = new Set<number>();
@@ -291,7 +542,7 @@ class Sat {
     }
   }
 
-  // 1 sat, 0 unsat, -1 budget exhausted
+  // 1 sat, 0 unsat, -1 budget exhausted, -3 assumed prefix inconsistent
   solve(maxConflicts: number): number {
     if (!this.ok) return 0;
     let restarts = 0, nextRestart = 100 * Sat.luby(0);
@@ -311,6 +562,16 @@ class Sat {
         else { const off = this.attach(L, true); this.enq(L[0]!, off, 0); }
       } else {
         if (sinceRestart >= nextRestart) { restarts++; sinceRestart = 0; nextRestart = 100 * Sat.luby(restarts); if (this.lims.length > 0) this.cancel(0); }
+        // assumptions: the first `na` literals of `assum` are decided in order, one level each (a literal that is
+        // already true gets an empty level); a false one means the assumed prefix is inconsistent: return -3
+        if (this.lims.length < this.na) {
+          const a = this.assum[this.lims.length]!;
+          const av = this.lval(a);
+          if (av === -1) return -3;
+          this.lims.push(this.tn);
+          if (av === 0) this.enq(a, -1, 0);
+          continue;
+        }
         let v = -1;
         while (this.hn > 0) { const c = this.hpop(); if (this.assign[c] === 0) { v = c; break; } }
         if (v < 0) return 1;
@@ -325,7 +586,6 @@ function encode(W: number, H: number, rows: number[][], cols: number[][]): Sat {
   const s = new Sat();
   const T = s.newVar(); // var 0 const true
   for (let c = 0; c < W * H; c++) s.newVar(); // cell vars 1..N
-  s.ncell = W * H;
   s.addClause([2 * T]);
   const TRUE = 2 * T, FALSE = 2 * T + 1;
   const add = (ls: number[]) => { if (ls.includes(TRUE)) return; const f = ls.filter((x) => x !== FALSE); s.addClause(f); };
@@ -375,20 +635,41 @@ const items = readdirSync(I).sort().map((id) => {
   for (let i = 0; i < W; i++) cols.push(cl(lines[1 + H + i]));
   return { id, W, H, rows, cols };
 });
-// small puzzles first; conflict budget scales with size
+// small puzzles first
 items.sort((a, b) => a.W * a.H - b.W * b.H || (a.id < b.id ? -1 : 1));
-// one global conflict pool, split evenly over the puzzles still to do (unused budget rolls over to later, larger ones)
-let pool = 45000;
+// SAT fallback: one global conflict pool, split over the puzzles still to do (unused budget rolls over)
+let pool = 40000;
+const KEEPS = [0.85, 0.7, 0.5, 0.25, 0];
 for (let n = 0; n < items.length; n++) {
   const { id, W, H, rows, cols } = items[n]!;
-  const s = encode(W, H, rows, cols);
-  s.init();
-  s.solve(Math.floor(pool / (items.length - n)));
-  pool -= s.conflicts;
+  const N = W * H;
+  const { p, bp, solved } = decimate(W, H, rows, cols, 4);
+  const cell = new Uint8Array(N); // 1 filled
+  if (solved) {
+    for (let c = 0; c < N; c++) cell[c] = p.g[c] === 1 ? 1 : 0;
+  } else {
+    // decimation dead-ended: SAT seeded with BP beliefs as phases and a prefix of the decisions as units
+    // (a prefix that turns out wrong is refuted quickly; then a shorter prefix is tried)
+    const budget = Math.floor(pool / (items.length - n));
+    const T = p.trail.length;
+    for (let c = 0; c < N; c++) cell[c] = p.g[c] === 1 || (p.g[c] === 0 && bp.belief(c) > 0.5) ? 1 : 0;
+    const s = encode(W, H, rows, cols);
+    s.init();
+    for (let c = 0; c < N; c++) s.phase[1 + c] = cell[c] ? 1 : -1;
+    for (let i = 0; i < T; i++) { const c = p.trail[i]!; s.assum.push(2 * (1 + c) + (p.g[c] === 1 ? 0 : 1)); }
+    let res = -1;
+    for (let r = 0; r < KEEPS.length && res !== 1 && res !== 0; r++) {
+      s.na = Math.floor(KEEPS[r]! * T);
+      if (s.lims.length > s.na) s.cancel(s.na);
+      res = s.solve(s.conflicts + Math.floor((budget - s.conflicts) / (KEEPS.length - r)));
+    }
+    pool -= s.conflicts;
+    for (let c = 0; c < N; c++) cell[c] = s.assign[1 + c] === 1 || (s.assign[1 + c] === 0 && s.phase[1 + c] === 1) ? 1 : 0;
+  }
   const out: string[] = [];
   for (let y = 0; y < H; y++) {
     let q = '';
-    for (let x = 0; x < W; x++) q += (s.assign[1 + y * W + x] === 1 || (s.assign[1 + y * W + x] === 0 && s.phase[1 + y * W + x] === 1)) ? '#' : '.';
+    for (let x = 0; x < W; x++) q += cell[y * W + x] ? '#' : '.';
     out.push(q);
   }
   mkdirSync(join(O, id), { recursive: true });
